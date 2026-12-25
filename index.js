@@ -1,21 +1,33 @@
-
 require("dotenv").config();
 
+const multer = require("multer");
 const { verifyToken, verifyRole } = require("./middleware/verifyToken");
 const express = require("express");
 const cors = require("cors");
 
-const {
-  MongoClient,
-  ServerApiVersion,
-  ObjectId,
-} = require("mongodb");
+const { MongoClient, ServerApiVersion, ObjectId } = require("mongodb");
 
 const app = express();
 const port = process.env.PORT || 5000;
 
 app.use(cors());
 app.use(express.json());
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 5 * 1024 * 1024,
+  },
+  fileFilter: (req, file, cb) => {
+    const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
+
+    if (!allowedTypes.includes(file.mimetype)) {
+      return cb(new Error("Only JPG, PNG and WEBP images are allowed."));
+    }
+
+    cb(null, true);
+  },
+});
 
 const client = new MongoClient(process.env.MONGODB_URL, {
   serverApi: {
@@ -33,9 +45,236 @@ async function run() {
 
     const productsCollection = db.collection("products");
     const usersCollection = db.collection("user");
-const storesCollection = db.collection("stores");
-const ordersCollection = db.collection("orders");
-const transactionsCollection = db.collection("transactions");
+    const storesCollection = db.collection("stores");
+    const ordersCollection = db.collection("orders");
+    const transactionsCollection = db.collection("transactions");
+
+    // Upload profile image to ImgBB
+    async function uploadToImgBB(image) {
+      if (!process.env.IMGBB_API_KEY) {
+        throw new Error("ImgBB API key is missing.");
+      }
+
+      const formData = new FormData();
+
+      formData.append("image", image);
+
+      const response = await fetch(
+        `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
+        {
+          method: "POST",
+          body: formData,
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.error?.message || "ImgBB upload failed.");
+      }
+
+      return result.data.url;
+    }
+
+    // Save profile image URL to MongoDB
+
+async function saveProfileImage(userId, imageUrl) {
+  const conditions = [{ id: userId }];
+
+  // Better Auth MongoDB ObjectId support
+  if (ObjectId.isValid(userId)) {
+    conditions.push({
+      _id: new ObjectId(userId),
+    });
+  }
+
+  // String _id support
+  conditions.push({
+    _id: userId,
+  });
+
+  const result = await usersCollection.updateOne(
+    { $or: conditions },
+    {
+      $set: {
+        image: imageUrl,
+        updatedAt: new Date(),
+      },
+    }
+  );
+
+  if (result.matchedCount === 0) {
+    console.error("USER NOT FOUND:", userId);
+
+    throw new Error("User not found in Better Auth database.");
+  }
+
+  return imageUrl;
+}
+
+// Get logged-in customer's orders
+app.get(
+  "/customer/orders",
+  verifyToken,
+  verifyRole("customer"),
+  async (req, res) => {
+    try {
+      const orders = await ordersCollection
+        .find({ customerId: req.user.id })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).json({
+        success: true,
+        orders,
+      });
+    } catch (error) {
+      console.error("CUSTOMER ORDERS ERROR:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to fetch your orders.",
+      });
+    }
+  }
+);
+
+// Cancel a pending order
+app.patch(
+  "/customer/orders/:id/cancel",
+  verifyToken,
+  verifyRole("customer"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid order ID.",
+        });
+      }
+
+      const result = await ordersCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          customerId: req.user.id,
+          status: "pending",
+        },
+        {
+          $set: {
+            status: "cancel",
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found or can no longer be cancelled.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Order cancelled successfully.",
+      });
+    } catch (error) {
+      console.error("CANCEL ORDER ERROR:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to cancel order.",
+      });
+    }
+  }
+);
+
+    // 1. Upload image from computer
+    app.post(
+      "/profile/upload-image",
+      verifyToken,
+      upload.single("image"),
+      async (req, res) => {
+        try {
+          if (!req.file) {
+            return res.status(400).json({
+              success: false,
+              message: "Please select an image.",
+            });
+          }
+
+          const base64Image = req.file.buffer.toString("base64");
+
+          const imageUrl = await uploadToImgBB(base64Image);
+
+          await saveProfileImage(req.user.id, imageUrl);
+
+          res.status(200).json({
+            success: true,
+            message: "Profile picture updated successfully.",
+            image: imageUrl,
+          });
+        } catch (error) {
+          console.error("PROFILE IMAGE UPLOAD ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: error.message || "Failed to upload profile image.",
+          });
+        }
+      },
+    );
+
+    // 2. Import image from URL and upload to ImgBB
+    app.post("/profile/upload-image-url", verifyToken, async (req, res) => {
+      try {
+        const { imageUrl } = req.body;
+
+        if (!imageUrl || typeof imageUrl !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: "Please provide an image URL.",
+          });
+        }
+
+        let parsedUrl;
+
+        try {
+          parsedUrl = new URL(imageUrl);
+        } catch {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid image URL.",
+          });
+        }
+
+        if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+          return res.status(400).json({
+            success: false,
+            message: "Only HTTP and HTTPS image URLs are allowed.",
+          });
+        }
+
+        const uploadedImageUrl = await uploadToImgBB(imageUrl);
+
+        await saveProfileImage(req.user.id, uploadedImageUrl);
+
+        res.status(200).json({
+          success: true,
+          message: "Profile picture imported successfully.",
+          image: uploadedImageUrl,
+        });
+      } catch (error) {
+        console.error("PROFILE IMAGE URL ERROR:", error);
+
+        res.status(500).json({
+          success: false,
+          message: error.message || "Failed to import image.",
+        });
+      }
+    });
 
     console.log("MongoDB Connected Successfully!");
 
@@ -93,68 +332,70 @@ const transactionsCollection = db.collection("transactions");
       }
     });
 
-// Admin Dashboard Statistics
-app.get(
-  "/admin/dashboard",
-  verifyToken,
-  verifyRole("admin"),
-  async (req, res) => {
-    try {
-      const [
-        totalCustomers,
-        totalManagers,
-        totalStores,
-        totalProducts,
-        totalOrders,
-        pendingOrders,
-        deliveredOrders,
-        revenueResult,
-      ] = await Promise.all([
-        usersCollection.countDocuments({ role: "customer" }),
-        usersCollection.countDocuments({ role: "store_manager" }),
-        storesCollection.countDocuments(),
-        productsCollection.countDocuments(),
-        ordersCollection.countDocuments(),
-        ordersCollection.countDocuments({ status: "pending" }),
-        ordersCollection.countDocuments({ status: "delivered" }),
-        transactionsCollection.aggregate([
-          {
-            $match: {
-              status: "success",
-            },
-          },
-          {
-            $group: {
-              _id: null,
-              total: { $sum: "$amount" },
-            },
-          },
-        ]).toArray(),
-      ]);
+    // Admin Dashboard Statistics
+    app.get(
+      "/admin/dashboard",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const [
+            totalCustomers,
+            totalManagers,
+            totalStores,
+            totalProducts,
+            totalOrders,
+            pendingOrders,
+            deliveredOrders,
+            revenueResult,
+          ] = await Promise.all([
+            usersCollection.countDocuments({ role: "customer" }),
+            usersCollection.countDocuments({ role: "store_manager" }),
+            storesCollection.countDocuments(),
+            productsCollection.countDocuments(),
+            ordersCollection.countDocuments(),
+            ordersCollection.countDocuments({ status: "pending" }),
+            ordersCollection.countDocuments({ status: "delivered" }),
+            transactionsCollection
+              .aggregate([
+                {
+                  $match: {
+                    status: "success",
+                  },
+                },
+                {
+                  $group: {
+                    _id: null,
+                    total: { $sum: "$amount" },
+                  },
+                },
+              ])
+              .toArray(),
+          ]);
 
-      res.status(200).json({
-        success: true,
-        statistics: {
-          totalCustomers,
-          totalManagers,
-          totalStores,
-          totalProducts,
-          totalOrders,
-          pendingOrders,
-          deliveredOrders,
-          totalRevenue: revenueResult[0]?.total || 0,
-        },
-      });
-    } catch (error) {
-      console.error("ADMIN DASHBOARD ERROR:", error);
+          res.status(200).json({
+            success: true,
+            statistics: {
+              totalCustomers,
+              totalManagers,
+              totalStores,
+              totalProducts,
+              totalOrders,
+              pendingOrders,
+              deliveredOrders,
+              totalRevenue: revenueResult[0]?.total || 0,
+            },
+          });
+        } catch (error) {
+          console.error("ADMIN DASHBOARD ERROR:", error);
 
-      res.status(500).json({
-        success: false,
-        message: "Failed to load admin dashboard statistics",
-      });
-    }
-  }
-);
+          res.status(500).json({
+            success: false,
+            message: "Failed to load admin dashboard statistics",
+          });
+        }
+      },
+    );
 
     // Store Manager Dashboard Test
     app.get(
@@ -166,7 +407,7 @@ app.get(
           message: "Welcome to Store Manager Dashboard",
           user: req.user,
         });
-      }
+      },
     );
 
     // Customer Dashboard Test
@@ -179,7 +420,7 @@ app.get(
           message: "Welcome to Customer Dashboard",
           user: req.user,
         });
-      }
+      },
     );
 
     app.listen(port, () => {
