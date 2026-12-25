@@ -729,6 +729,95 @@ app.patch(
     }
   },
 );
+
+// GET Manager Assigned Store
+app.get(
+  "/manager/store",
+  verifyToken,
+  verifyRole("store_manager"),
+  async (req, res) => {
+    try {
+      const store = await storesCollection.findOne({
+        managerId: req.user.id,
+      });
+
+      if (!store) {
+        return res.status(404).json({
+          success: false,
+          message: "No store is assigned to your account.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        store,
+      });
+    } catch (error) {
+      console.error("GET MANAGER STORE ERROR:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to fetch store information.",
+      });
+    }
+  },
+);
+
+app.patch(
+  "/manager/store",
+  verifyToken,
+  verifyRole("store_manager"),
+  async (req, res) => {
+    try {
+      const { storeName, description, address, phone, email } = req.body;
+
+      if (!storeName?.trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "Store name is required.",
+        });
+      }
+
+      const result = await storesCollection.updateOne(
+        { managerId: req.user.id },
+        {
+          $set: {
+            storeName: storeName.trim(),
+            description: description?.trim() || "",
+            address: address?.trim() || "",
+            phone: phone?.trim() || "",
+            email: email?.trim() || "",
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "No assigned store found.",
+        });
+      }
+
+      const updatedStore = await storesCollection.findOne({
+        managerId: req.user.id,
+      });
+
+      res.status(200).json({
+        success: true,
+        message: "Store updated successfully.",
+        store: updatedStore,
+      });
+    } catch (error) {
+      console.error("UPDATE MANAGER STORE ERROR:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to update store.",
+      });
+    }
+  },
+);
     // 1. Upload image from computer
     app.post(
       "/profile/upload-image",
