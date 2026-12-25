@@ -415,10 +415,10 @@ async function run() {
 
     // ==================================================
     // 8. STORE MANAGER PRODUCT ROUTES
+    // MULTIPLE STORE SUPPORT
     // ==================================================
 
     // ADD PRODUCT
-
     app.post(
       "/manager/products",
       verifyToken,
@@ -435,6 +435,7 @@ async function run() {
             availability,
             shortDescription,
             description,
+            storeId,
           } = req.body;
 
           const validation = validateProductData({
@@ -454,16 +455,28 @@ async function run() {
             });
           }
 
-          const { regularPrice, discountPercentage } = validation;
-
-          const assignedStore = await getAssignedStore(req.user.id);
-
-          if (!assignedStore) {
-            return res.status(403).json({
+          // Validate selected store
+          if (!storeId || !isValidObjectId(storeId)) {
+            return res.status(400).json({
               success: false,
-              message: "No store is assigned to your account.",
+              message: "Please select a valid store.",
             });
           }
+
+          // Verify store ownership
+          const selectedStore = await storesCollection.findOne({
+            _id: new ObjectId(storeId),
+            managerId: req.user.id,
+          });
+
+          if (!selectedStore) {
+            return res.status(403).json({
+              success: false,
+              message: "You cannot add products to this store.",
+            });
+          }
+
+          const { regularPrice, discountPercentage } = validation;
 
           const imageUrls = normalizeArray(req.body.imageUrls);
           const uploadedFiles = req.files || [];
@@ -500,9 +513,12 @@ async function run() {
             reviewCount: 0,
             category: category.trim(),
             discount: discountPercentage,
-            storeName: assignedStore.storeName || assignedStore.name,
-            storeId: assignedStore._id,
+
+            // Selected store information
+            storeName: selectedStore.storeName || selectedStore.name,
+            storeId: selectedStore._id,
             managerId: req.user.id,
+
             price: regularPrice,
             discountPrice,
             unit: unit.trim(),
@@ -542,16 +558,48 @@ async function run() {
       },
     );
 
-    // GET MANAGER PRODUCTS
-
+    // GET ALL MANAGER PRODUCTS
+    // Optional query: ?storeId=STORE_ID
     app.get(
       "/manager/products",
       verifyToken,
       verifyRole("store_manager"),
       async (req, res) => {
         try {
+          const { storeId } = req.query;
+
+          const filter = {
+            managerId: req.user.id,
+          };
+
+          // Filter by selected store if provided
+          if (storeId) {
+            if (!isValidObjectId(storeId)) {
+              return res.status(400).json({
+                success: false,
+                message: "Invalid store ID.",
+              });
+            }
+
+            const selectedStore = await storesCollection.findOne({
+              _id: new ObjectId(storeId),
+              managerId: req.user.id,
+            });
+
+            if (!selectedStore) {
+              return res.status(403).json({
+                success: false,
+                message: "You cannot access this store.",
+              });
+            }
+
+            filter.storeId = {
+              $in: [new ObjectId(storeId), storeId],
+            };
+          }
+
           const products = await productsCollection
-            .find({ managerId: req.user.id })
+            .find(filter)
             .sort({ createdAt: -1 })
             .toArray();
 
@@ -571,7 +619,6 @@ async function run() {
     );
 
     // GET SINGLE MANAGER PRODUCT
-
     app.get(
       "/manager/products/:id",
       verifyToken,
@@ -615,7 +662,6 @@ async function run() {
     );
 
     // UPDATE MANAGER PRODUCT
-
     app.patch(
       "/manager/products/:id",
       verifyToken,
@@ -674,6 +720,29 @@ async function run() {
 
           const { regularPrice, discountPercentage } = validation;
 
+          // Keep existing store unless another owned store is selected
+          const requestedStoreId =
+            req.body.storeId || existingProduct.storeId?.toString();
+
+          if (!requestedStoreId || !isValidObjectId(requestedStoreId)) {
+            return res.status(400).json({
+              success: false,
+              message: "Please select a valid store.",
+            });
+          }
+
+          const selectedStore = await storesCollection.findOne({
+            _id: new ObjectId(requestedStoreId),
+            managerId: req.user.id,
+          });
+
+          if (!selectedStore) {
+            return res.status(403).json({
+              success: false,
+              message: "You cannot move this product to that store.",
+            });
+          }
+
           const requestedRetainedImages = normalizeArray(
             req.body.existingImages,
           );
@@ -721,6 +790,11 @@ async function run() {
             image: finalImages[0],
             images: finalImages,
             category: category.trim(),
+
+            // Store information
+            storeName: selectedStore.storeName || selectedStore.name,
+            storeId: selectedStore._id,
+
             price: regularPrice,
             discount: discountPercentage,
             discountPrice,
@@ -729,7 +803,7 @@ async function run() {
             shortDescription: shortDescription.trim(),
             description: description?.trim() || "",
 
-            // Editing a product requires admin re-approval.
+            // Editing requires admin re-approval
             approvalStatus: "pending",
             adminNote: "",
             approvedAt: null,
@@ -750,6 +824,7 @@ async function run() {
 
           const savedProduct = await productsCollection.findOne({
             _id: new ObjectId(id),
+            managerId: req.user.id,
           });
 
           res.status(200).json({
@@ -769,7 +844,6 @@ async function run() {
     );
 
     // DELETE MANAGER PRODUCT
-
     app.delete(
       "/manager/products/:id",
       verifyToken,
@@ -817,77 +891,216 @@ async function run() {
     // 9. MANAGER STORE ROUTES
     // ==================================================
 
-    // GET ASSIGNED STORE
+    // ==========================================
+    // MANAGER MULTIPLE STORE MANAGEMENT
+    // ==========================================
 
+    const getManagerStores = async (managerId) => {
+  return await storesCollection
+    .find({ managerId })
+    .sort({ createdAt: -1 })
+    .toArray();
+};
+
+    // GET ALL MANAGER STORES
     app.get(
-      "/manager/store",
+      "/manager/stores",
       verifyToken,
       verifyRole("store_manager"),
       async (req, res) => {
         try {
-          const store = await getAssignedStore(req.user.id);
+          const stores = await getManagerStores(req.user.id);
 
-          if (!store) {
-            return res.status(404).json({
-              success: false,
-              message: "No store is assigned to your account.",
-            });
-          }
+          const manager = await usersCollection.findOne({
+            id: req.user.id,
+            role: "store_manager",
+          });
+
+          const isPremium =
+            manager?.subscriptionPlan === "premium" &&
+            ["active", "trialing"].includes(manager?.subscriptionStatus);
 
           res.status(200).json({
             success: true,
-            store,
+            stores,
+            subscription: {
+              plan: isPremium ? "premium" : "free",
+              storeLimit: isPremium ? null : 3,
+              storeCount: stores.length,
+            },
           });
         } catch (error) {
-          console.error("GET MANAGER STORE ERROR:", error);
+          console.error("Get manager stores error:", error);
 
           res.status(500).json({
             success: false,
-            message: "Failed to fetch store information.",
+            message: "Failed to fetch stores.",
           });
         }
       },
     );
 
-    // UPDATE ASSIGNED STORE
-
-    app.patch(
-      "/manager/store",
+    // CREATE NEW STORE
+    app.post(
+      "/manager/stores",
       verifyToken,
       verifyRole("store_manager"),
       async (req, res) => {
         try {
           const { storeName, description, address, phone, email } = req.body;
 
-          if (!storeName?.trim()) {
+          if (!storeName?.trim() || !address?.trim() || !phone?.trim()) {
             return res.status(400).json({
               success: false,
-              message: "Store name is required.",
+              message: "Store name, address and phone are required.",
             });
+          }
+
+const manager = await usersCollection.findOne({
+  $or: [
+    { id: req.user.id },
+    { _id: req.user.id },
+    ...(ObjectId.isValid(req.user.id)
+      ? [{ _id: new ObjectId(req.user.id) }]
+      : []),
+  ],
+  role: "store_manager",
+});
+
+if (!manager) {
+  return res.status(404).json({
+    success: false,
+    message: "Manager not found.",
+  });
+}
+
+          if (!manager) {
+            return res.status(404).json({
+              success: false,
+              message: "Manager not found.",
+            });
+          }
+
+          const storeCount = await storesCollection.countDocuments({
+            managerId: req.user.id,
+          });
+
+          const isPremium =
+            manager.subscriptionPlan === "premium" &&
+            ["active", "trialing"].includes(manager.subscriptionStatus);
+
+          // FREE PLAN LIMIT
+          if (!isPremium && storeCount >= 3) {
+            return res.status(403).json({
+              success: false,
+              code: "PREMIUM_REQUIRED",
+              message: "Free plan allows only 3 stores. Upgrade to Premium.",
+            });
+          }
+
+          const newStore = {
+            storeName: storeName.trim(),
+            description: description?.trim() || "",
+            address: address.trim(),
+            phone: phone.trim(),
+            email: email?.trim() || "",
+            managerId: req.user.id,
+            isActive: true,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          };
+
+          const result = await storesCollection.insertOne(newStore);
+
+          res.status(201).json({
+            success: true,
+            message: "Store created successfully.",
+            store: {
+              ...newStore,
+              _id: result.insertedId,
+            },
+          });
+        } catch (error) {
+          console.error("Create store error:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to create store.",
+          });
+        }
+      },
+    );
+
+    // UPDATE STORE
+    app.patch(
+      "/manager/stores/:id",
+      verifyToken,
+      verifyRole("store_manager"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!isValidObjectId(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid store ID.",
+            });
+          }
+
+          const { storeName, description, address, phone, email } = req.body;
+
+          const updateData = {
+            updatedAt: new Date(),
+          };
+
+          if (storeName !== undefined) {
+            if (!storeName.trim()) {
+              return res.status(400).json({
+                success: false,
+                message: "Store name cannot be empty.",
+              });
+            }
+
+            updateData.storeName = storeName.trim();
+          }
+
+          if (description !== undefined) {
+            updateData.description = description.trim();
+          }
+
+          if (address !== undefined) {
+            updateData.address = address.trim();
+          }
+
+          if (phone !== undefined) {
+            updateData.phone = phone.trim();
+          }
+
+          if (email !== undefined) {
+            updateData.email = email.trim();
           }
 
           const result = await storesCollection.updateOne(
-            { managerId: req.user.id },
             {
-              $set: {
-                storeName: storeName.trim(),
-                description: description?.trim() || "",
-                address: address?.trim() || "",
-                phone: phone?.trim() || "",
-                email: email?.trim() || "",
-                updatedAt: new Date(),
-              },
+              _id: new ObjectId(id),
+              managerId: req.user.id,
+            },
+            {
+              $set: updateData,
             },
           );
 
-          if (result.matchedCount === 0) {
+          if (!result.matchedCount) {
             return res.status(404).json({
               success: false,
-              message: "No assigned store found.",
+              message: "Store not found.",
             });
           }
 
-          const updatedStore = await getAssignedStore(req.user.id);
+          const updatedStore = await storesCollection.findOne({
+            _id: new ObjectId(id),
+            managerId: req.user.id,
+          });
 
           res.status(200).json({
             success: true,
@@ -895,11 +1108,75 @@ async function run() {
             store: updatedStore,
           });
         } catch (error) {
-          console.error("UPDATE MANAGER STORE ERROR:", error);
+          console.error("Update store error:", error);
 
           res.status(500).json({
             success: false,
             message: "Failed to update store.",
+          });
+        }
+      },
+    );
+
+    // DELETE STORE
+    app.delete(
+      "/manager/stores/:id",
+      verifyToken,
+      verifyRole("store_manager"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!isValidObjectId(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid store ID.",
+            });
+          }
+
+          const store = await storesCollection.findOne({
+            _id: new ObjectId(id),
+            managerId: req.user.id,
+          });
+
+          if (!store) {
+            return res.status(404).json({
+              success: false,
+              message: "Store not found.",
+            });
+          }
+
+          // Prevent deleting a store that still has products.
+          const productCount = await productsCollection.countDocuments({
+            storeId: {
+              $in: [new ObjectId(id), id],
+            },
+            managerId: req.user.id,
+          });
+
+          if (productCount > 0) {
+            return res.status(400).json({
+              success: false,
+              message:
+                "Please remove or reassign this store's products before deleting it.",
+            });
+          }
+
+          await storesCollection.deleteOne({
+            _id: new ObjectId(id),
+            managerId: req.user.id,
+          });
+
+          res.status(200).json({
+            success: true,
+            message: "Store deleted successfully.",
+          });
+        } catch (error) {
+          console.error("Delete store error:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to delete store.",
           });
         }
       },
