@@ -1,23 +1,24 @@
 require("dotenv").config();
 
-const multer = require("multer");
-const { verifyToken, verifyRole } = require("./middleware/verifyToken");
 const express = require("express");
 const cors = require("cors");
-
+const multer = require("multer");
 const { MongoClient, ServerApiVersion, ObjectId } = require("mongodb");
+const { verifyToken, verifyRole } = require("./middleware/verifyToken");
+
+// ==================================================
+// 1. APP CONFIGURATION
+// ==================================================
 
 const app = express();
 const port = process.env.PORT || 5000;
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "10mb" }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 5 * 1024 * 1024,
-  },
+  limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
 
@@ -29,6 +30,14 @@ const upload = multer({
   },
 });
 
+// ==================================================
+// 2. MONGODB CONFIGURATION
+// ==================================================
+
+if (!process.env.MONGODB_URL) {
+  throw new Error("MONGODB_URL is missing from environment variables.");
+}
+
 const client = new MongoClient(process.env.MONGODB_URL, {
   serverApi: {
     version: ServerApiVersion.v1,
@@ -36,6 +45,124 @@ const client = new MongoClient(process.env.MONGODB_URL, {
     deprecationErrors: true,
   },
 });
+
+// ==================================================
+// 3. COMMON HELPERS
+// ==================================================
+
+const isValidObjectId = (id) => ObjectId.isValid(id);
+
+const normalizeArray = (value) => {
+  if (!value) return [];
+  return Array.isArray(value) ? value : [value];
+};
+
+const isValidHttpUrl = (value) => {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol);
+  } catch {
+    return false;
+  }
+};
+
+const calculateDiscountPrice = (price, discount) => {
+  if (discount <= 0) return null;
+  return Number((price - (price * discount) / 100).toFixed(2));
+};
+
+const validateProductData = (data) => {
+  const {
+    name,
+    category,
+    price,
+    discount,
+    unit,
+    availability,
+    shortDescription,
+  } = data;
+
+  if (
+    typeof name !== "string" ||
+    !name.trim() ||
+    typeof category !== "string" ||
+    !category.trim() ||
+    price === undefined ||
+    price === "" ||
+    typeof unit !== "string" ||
+    !unit.trim() ||
+    typeof shortDescription !== "string" ||
+    !shortDescription.trim()
+  ) {
+    return {
+      valid: false,
+      message: "Please fill in all required fields.",
+    };
+  }
+
+  if (availability !== "true" && availability !== "false") {
+    return {
+      valid: false,
+      message: "Availability must be either true or false.",
+    };
+  }
+
+  const regularPrice = Number(price);
+  const discountPercentage = Number(discount || 0);
+
+  if (
+    !Number.isFinite(regularPrice) ||
+    regularPrice <= 0 ||
+    !Number.isFinite(discountPercentage) ||
+    discountPercentage < 0 ||
+    discountPercentage > 100
+  ) {
+    return {
+      valid: false,
+      message: "Please provide a valid price and discount.",
+    };
+  }
+
+  return {
+    valid: true,
+    regularPrice,
+    discountPercentage,
+    availability: availability === "true",
+  };
+};
+
+// ==================================================
+// 4. IMAGE UPLOAD - IMGBB
+// ==================================================
+
+async function uploadToImgBB(image) {
+  if (!process.env.IMGBB_API_KEY) {
+    throw new Error("ImgBB API key is missing.");
+  }
+
+  const formData = new FormData();
+  formData.append("image", image);
+
+  const response = await fetch(
+    `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
+    {
+      method: "POST",
+      body: formData,
+    },
+  );
+
+  const result = await response.json();
+
+  if (!response.ok || !result.success) {
+    throw new Error(result.error?.message || "ImgBB upload failed.");
+  }
+
+  return result.data.url;
+}
+
+// ==================================================
+// 5. DATABASE INITIALIZATION
+// ==================================================
 
 async function run() {
   try {
@@ -48,50 +175,39 @@ async function run() {
     const storesCollection = db.collection("stores");
     const ordersCollection = db.collection("orders");
     const transactionsCollection = db.collection("transactions");
+    const reviewsCollection = db.collection("reviews");
 
-    // Upload profile image to ImgBB
-    async function uploadToImgBB(image) {
-      if (!process.env.IMGBB_API_KEY) {
-        throw new Error("ImgBB API key is missing.");
-      }
+    console.log("MongoDB Connected Successfully!");
 
-      const formData = new FormData();
+    // --------------------------------------------------
+    // 5.1 MIGRATE OLD PRODUCTS
+    // --------------------------------------------------
 
-      formData.append("image", image);
-
-      const response = await fetch(
-        `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
-        {
-          method: "POST",
-          body: formData,
+    // Existing products without approvalStatus are approved.
+    await productsCollection.updateMany(
+      { approvalStatus: { $exists: false } },
+      {
+        $set: {
+          approvalStatus: "approved",
+          adminNote: "",
+          approvedAt: new Date(),
+          approvedBy: null,
         },
-      );
+      },
+    );
 
-      const result = await response.json();
+    console.log("Product approval migration completed.");
 
-      if (!response.ok || !result.success) {
-        throw new Error(result.error?.message || "ImgBB upload failed.");
-      }
-
-      return result.data.url;
-    }
-
-    // Save profile image URL to MongoDB
+    // --------------------------------------------------
+    // 5.2 PROFILE IMAGE HELPER
+    // --------------------------------------------------
 
     async function saveProfileImage(userId, imageUrl) {
-      const conditions = [{ id: userId }];
+      const conditions = [{ id: userId }, { _id: userId }];
 
-      // Better Auth MongoDB ObjectId support
       if (ObjectId.isValid(userId)) {
-        conditions.push({
-          _id: new ObjectId(userId),
-        });
+        conditions.push({ _id: new ObjectId(userId) });
       }
-
-      // String _id support
-      conditions.push({
-        _id: userId,
-      });
 
       const result = await usersCollection.updateOne(
         { $or: conditions },
@@ -104,15 +220,120 @@ async function run() {
       );
 
       if (result.matchedCount === 0) {
-        console.error("USER NOT FOUND:", userId);
-
         throw new Error("User not found in Better Auth database.");
       }
 
       return imageUrl;
     }
 
-    // Get logged-in customer's orders
+    // --------------------------------------------------
+    // 5.3 STORE MANAGER HELPER
+    // --------------------------------------------------
+
+    async function getAssignedStore(managerId) {
+      return storesCollection.findOne({ managerId });
+    }
+
+    // --------------------------------------------------
+    // 5.4 PRODUCT IMAGE HELPER
+    // --------------------------------------------------
+
+    async function processProductImages({
+      uploadedFiles = [],
+      imageUrls = [],
+      retainedImages = [],
+    }) {
+      const totalImages =
+        uploadedFiles.length + imageUrls.length + retainedImages.length;
+
+      if (totalImages > 5) {
+        throw new Error("Maximum 5 images are allowed per product.");
+      }
+
+      const uploadedImageUrls = [];
+
+      for (const file of uploadedFiles) {
+        const imageUrl = await uploadToImgBB(file.buffer.toString("base64"));
+        uploadedImageUrls.push(imageUrl);
+      }
+
+      for (const imageLink of imageUrls) {
+        if (
+          typeof imageLink !== "string" ||
+          !isValidHttpUrl(imageLink.trim())
+        ) {
+          throw new Error("Please provide valid HTTP or HTTPS image URLs.");
+        }
+
+        const imageUrl = await uploadToImgBB(imageLink.trim());
+        uploadedImageUrls.push(imageUrl);
+      }
+
+      return [...retainedImages, ...uploadedImageUrls];
+    }
+
+    // --------------------------------------------------
+    // 5.5 REVIEW HELPER
+    // --------------------------------------------------
+
+    async function updateProductRating(productId) {
+      const result = await reviewsCollection
+        .aggregate([
+          { $match: { productId } },
+          {
+            $group: {
+              _id: null,
+              averageRating: { $avg: "$rating" },
+              reviewCount: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray();
+
+      const averageRating = result[0]
+        ? Number(result[0].averageRating.toFixed(1))
+        : 0;
+
+      const reviewCount = result[0]?.reviewCount || 0;
+
+      await productsCollection.updateOne(
+        { _id: new ObjectId(productId) },
+        {
+          $set: {
+            rating: averageRating,
+            reviewCount,
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
+
+    // --------------------------------------------------
+    // 5.6 DATABASE INDEXES
+    // --------------------------------------------------
+
+    await reviewsCollection.createIndex(
+      { customerId: 1, productId: 1 },
+      { unique: true },
+    );
+
+    await reviewsCollection.createIndex({ productId: 1 });
+    await reviewsCollection.createIndex({ createdAt: -1 });
+
+    // ==================================================
+    // 6. ROOT ROUTE
+    // ==================================================
+
+    app.get("/", (req, res) => {
+      res.status(200).send("Nature Avenue CRUD server is running!");
+    });
+
+    // ==================================================
+    // 7. CUSTOMER ROUTES
+    // ==================================================
+
+    // GET CUSTOMER ORDERS
+
     app.get(
       "/customer/orders",
       verifyToken,
@@ -139,7 +360,8 @@ async function run() {
       },
     );
 
-    // Cancel a pending order
+    // CANCEL CUSTOMER ORDER
+
     app.patch(
       "/customer/orders/:id/cancel",
       verifyToken,
@@ -148,7 +370,7 @@ async function run() {
         try {
           const { id } = req.params;
 
-          if (!ObjectId.isValid(id)) {
+          if (!isValidObjectId(id)) {
             return res.status(400).json({
               success: false,
               message: "Invalid order ID.",
@@ -191,7 +413,12 @@ async function run() {
       },
     );
 
-    // Add Product - Store Manager (Maximum 5 Images)
+    // ==================================================
+    // 8. STORE MANAGER PRODUCT ROUTES
+    // ==================================================
+
+    // ADD PRODUCT
+
     app.post(
       "/manager/products",
       verifyToken,
@@ -205,55 +432,31 @@ async function run() {
             price,
             discount,
             unit,
-            stock,
+            availability,
             shortDescription,
             description,
           } = req.body;
 
-          if (
-            !name?.trim() ||
-            !category ||
-            !price ||
-            !unit ||
-            stock === undefined ||
-            !shortDescription?.trim()
-          ) {
-            return res.status(400).json({
-              success: false,
-              message: "Please fill in all required fields.",
-            });
-          }
-
-          const regularPrice = Number(price);
-          const discountPercentage = Number(discount || 0);
-          const stockQuantity = Number(stock);
-
-          if (
-            !Number.isFinite(regularPrice) ||
-            regularPrice <= 0 ||
-            !Number.isFinite(discountPercentage) ||
-            discountPercentage < 0 ||
-            discountPercentage > 100 ||
-            !Number.isInteger(stockQuantity) ||
-            stockQuantity < 0
-          ) {
-            return res.status(400).json({
-              success: false,
-              message: "Please provide valid price, discount and stock.",
-            });
-          }
-          console.log("LOGGED IN MANAGER ID:", req.user.id);
-          console.log("LOGGED IN MANAGER ROLE:", req.user.role);
-
-          const allStores = await storesCollection.find({}).toArray();
-
-          console.log("ALL STORES:", allStores);
-          // Find assigned store
-          const assignedStore = await storesCollection.findOne({
-            managerId: req.user.id,
+          const validation = validateProductData({
+            name,
+            category,
+            price,
+            discount,
+            unit,
+            availability,
+            shortDescription,
           });
 
-          console.log("ASSIGNED STORE:", assignedStore);
+          if (!validation.valid) {
+            return res.status(400).json({
+              success: false,
+              message: validation.message,
+            });
+          }
+
+          const { regularPrice, discountPercentage } = validation;
+
+          const assignedStore = await getAssignedStore(req.user.id);
 
           if (!assignedStore) {
             return res.status(403).json({
@@ -262,13 +465,7 @@ async function run() {
             });
           }
 
-          // Get uploaded files and image URLs
-          const imageUrls = req.body.imageUrls
-            ? Array.isArray(req.body.imageUrls)
-              ? req.body.imageUrls
-              : [req.body.imageUrls]
-            : [];
-
+          const imageUrls = normalizeArray(req.body.imageUrls);
           const uploadedFiles = req.files || [];
 
           if (uploadedFiles.length + imageUrls.length === 0) {
@@ -285,63 +482,41 @@ async function run() {
             });
           }
 
-          // Upload computer images to ImgBB
-          const uploadedImageUrls = await Promise.all(
-            uploadedFiles.map((file) =>
-              uploadToImgBB(file.buffer.toString("base64")),
-            ),
+          const finalImages = await processProductImages({
+            uploadedFiles,
+            imageUrls,
+          });
+
+          const discountPrice = calculateDiscountPrice(
+            regularPrice,
+            discountPercentage,
           );
-
-          // Import URL images to ImgBB
-          for (const imageLink of imageUrls) {
-            let parsedUrl;
-
-            try {
-              parsedUrl = new URL(imageLink.trim());
-            } catch {
-              return res.status(400).json({
-                success: false,
-                message: "Invalid image URL.",
-              });
-            }
-
-            if (!["http:", "https:"].includes(parsedUrl.protocol)) {
-              return res.status(400).json({
-                success: false,
-                message: "Only HTTP and HTTPS image URLs are allowed.",
-              });
-            }
-
-            const importedImage = await uploadToImgBB(imageLink.trim());
-            uploadedImageUrls.push(importedImage);
-          }
-
-          const discountPrice =
-            discountPercentage > 0
-              ? Number(
-                  (
-                    regularPrice -
-                    (regularPrice * discountPercentage) / 100
-                  ).toFixed(2),
-                )
-              : null;
 
           const newProduct = {
             name: name.trim(),
-            image: uploadedImageUrls[0],
-            images: uploadedImageUrls,
+            image: finalImages[0],
+            images: finalImages,
             rating: 0,
-            category,
+            reviewCount: 0,
+            category: category.trim(),
             discount: discountPercentage,
             storeName: assignedStore.storeName || assignedStore.name,
             storeId: assignedStore._id,
             managerId: req.user.id,
             price: regularPrice,
             discountPrice,
-            unit,
-            stock: stockQuantity,
+            unit: unit.trim(),
+            availability: validation.availability,
+            stock: 0,
             shortDescription: shortDescription.trim(),
             description: description?.trim() || "",
+
+            // Approval system
+            approvalStatus: "pending",
+            adminNote: "",
+            approvedAt: null,
+            approvedBy: null,
+
             createdAt: new Date(),
             updatedAt: new Date(),
           };
@@ -350,7 +525,7 @@ async function run() {
 
           res.status(201).json({
             success: true,
-            message: "Product added successfully.",
+            message: "Product submitted for admin approval.",
             product: {
               ...newProduct,
               _id: result.insertedId,
@@ -367,458 +542,375 @@ async function run() {
       },
     );
 
-    // GET: Manager-এর নিজের Store-এর Products
-app.get(
-  "/manager/products",
-  verifyToken,
-  verifyRole("store_manager"),
-  async (req, res) => {
-    try {
-      const products = await productsCollection
-        .find({ managerId: req.user.id })
-        .sort({ createdAt: -1 })
-        .toArray();
+    // GET MANAGER PRODUCTS
 
-      res.json({
-        success: true,
-        products,
-      });
-    } catch (error) {
-      console.error("GET MANAGER PRODUCTS ERROR:", error);
-      res.status(500).json({
-        success: false,
-        message: "Failed to fetch products.",
-      });
-    }
-  }
-);
-
-// DELETE: Manager নিজের Product-ই delete করতে পারবে
-app.delete(
-  "/manager/products/:id",
-  verifyToken,
-  verifyRole("store_manager"),
-  async (req, res) => {
-    try {
-      const { id } = req.params;
-
-      if (!ObjectId.isValid(id)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid product ID.",
-        });
-      }
-
-      const result = await productsCollection.deleteOne({
-        _id: new ObjectId(id),
-        managerId: req.user.id,
-      });
-
-      if (result.deletedCount === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "Product not found or you are not authorized to delete it.",
-        });
-      }
-
-      res.json({
-        success: true,
-        message: "Product deleted successfully.",
-      });
-    } catch (error) {
-      console.error("DELETE MANAGER PRODUCT ERROR:", error);
-      res.status(500).json({
-        success: false,
-        message: "Failed to delete product.",
-      });
-    }
-  }
-);
-
-// GET Manager Products
-app.get(
-  "/manager/products",
-  verifyToken,
-  verifyRole("store_manager"),
-  async (req, res) => {
-    try {
-      const products = await productsCollection
-        .find({ managerId: req.user.id })
-        .sort({ createdAt: -1 })
-        .toArray();
-
-      res.status(200).json({
-        success: true,
-        products,
-      });
-    } catch (error) {
-      console.error("GET MANAGER PRODUCTS ERROR:", error);
-      res.status(500).json({
-        success: false,
-        message: "Failed to fetch products.",
-      });
-    }
-  },
-);
-
-// DELETE Manager Product
-app.delete(
-  "/manager/products/:id",
-  verifyToken,
-  verifyRole("store_manager"),
-  async (req, res) => {
-    try {
-      const { id } = req.params;
-
-      if (!ObjectId.isValid(id)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid product ID.",
-        });
-      }
-
-      const result = await productsCollection.deleteOne({
-        _id: new ObjectId(id),
-        managerId: req.user.id,
-      });
-
-      if (result.deletedCount === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "Product not found or you do not have permission to delete it.",
-        });
-      }
-
-      res.status(200).json({
-        success: true,
-        message: "Product deleted successfully.",
-      });
-    } catch (error) {
-      console.error("DELETE MANAGER PRODUCT ERROR:", error);
-      res.status(500).json({
-        success: false,
-        message: "Failed to delete product.",
-      });
-    }
-  },
-);
-
-// GET Single Manager Product
-app.get(
-  "/manager/products/:id",
-  verifyToken,
-  verifyRole("store_manager"),
-  async (req, res) => {
-    try {
-      const { id } = req.params;
-
-      if (!ObjectId.isValid(id)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid product ID.",
-        });
-      }
-
-      const product = await productsCollection.findOne({
-        _id: new ObjectId(id),
-        managerId: req.user.id,
-      });
-
-      if (!product) {
-        return res.status(404).json({
-          success: false,
-          message: "Product not found.",
-        });
-      }
-
-      res.status(200).json({ success: true, product });
-    } catch (error) {
-      console.error("GET MANAGER PRODUCT ERROR:", error);
-      res.status(500).json({
-        success: false,
-        message: "Failed to fetch product.",
-      });
-    }
-  },
-);
-
-// UPDATE Manager Product
-app.patch(
-  "/manager/products/:id",
-  verifyToken,
-  verifyRole("store_manager"),
-  upload.array("images", 5),
-  async (req, res) => {
-    try {
-      const { id } = req.params;
-
-      if (!ObjectId.isValid(id)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid product ID.",
-        });
-      }
-
-      const existingProduct = await productsCollection.findOne({
-        _id: new ObjectId(id),
-        managerId: req.user.id,
-      });
-
-      if (!existingProduct) {
-        return res.status(404).json({
-          success: false,
-          message: "Product not found.",
-        });
-      }
-
-      const {
-        name,
-        category,
-        price,
-        discount,
-        unit,
-        stock,
-        shortDescription,
-        description,
-      } = req.body;
-
-      if (
-        !name?.trim() ||
-        !category ||
-        !price ||
-        !unit ||
-        stock === undefined ||
-        !shortDescription?.trim()
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Please fill in all required fields.",
-        });
-      }
-
-      const regularPrice = Number(price);
-      const discountPercentage = Number(discount || 0);
-      const stockQuantity = Number(stock);
-
-      if (
-        !Number.isFinite(regularPrice) ||
-        regularPrice <= 0 ||
-        !Number.isFinite(discountPercentage) ||
-        discountPercentage < 0 ||
-        discountPercentage > 100 ||
-        !Number.isInteger(stockQuantity) ||
-        stockQuantity < 0
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Please provide valid price, discount and stock.",
-        });
-      }
-
-      let retainedImages = req.body.existingImages || [];
-
-      if (!Array.isArray(retainedImages)) {
-        retainedImages = [retainedImages];
-      }
-
-      const uploadedFiles = req.files || [];
-      const imageUrls = req.body.imageUrls
-        ? Array.isArray(req.body.imageUrls)
-          ? req.body.imageUrls
-          : [req.body.imageUrls]
-        : [];
-
-      if (retainedImages.length + uploadedFiles.length + imageUrls.length > 5) {
-        return res.status(400).json({
-          success: false,
-          message: "Maximum 5 images are allowed.",
-        });
-      }
-
-      const uploadedImageUrls = [];
-
-      for (const file of uploadedFiles) {
-        const imageUrl = await uploadToImgBB(
-          file.buffer.toString("base64"),
-        );
-        uploadedImageUrls.push(imageUrl);
-      }
-
-      for (const imageLink of imageUrls) {
-        let parsedUrl;
-
+    app.get(
+      "/manager/products",
+      verifyToken,
+      verifyRole("store_manager"),
+      async (req, res) => {
         try {
-          parsedUrl = new URL(imageLink.trim());
-        } catch {
-          return res.status(400).json({
+          const products = await productsCollection
+            .find({ managerId: req.user.id })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+          res.status(200).json({
+            success: true,
+            products,
+          });
+        } catch (error) {
+          console.error("GET MANAGER PRODUCTS ERROR:", error);
+
+          res.status(500).json({
             success: false,
-            message: "Invalid image URL.",
+            message: "Failed to fetch products.",
           });
         }
+      },
+    );
 
-        if (!["http:", "https:"].includes(parsedUrl.protocol)) {
-          return res.status(400).json({
+    // GET SINGLE MANAGER PRODUCT
+
+    app.get(
+      "/manager/products/:id",
+      verifyToken,
+      verifyRole("store_manager"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!isValidObjectId(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid product ID.",
+            });
+          }
+
+          const product = await productsCollection.findOne({
+            _id: new ObjectId(id),
+            managerId: req.user.id,
+          });
+
+          if (!product) {
+            return res.status(404).json({
+              success: false,
+              message: "Product not found.",
+            });
+          }
+
+          res.status(200).json({
+            success: true,
+            product,
+          });
+        } catch (error) {
+          console.error("GET MANAGER PRODUCT ERROR:", error);
+
+          res.status(500).json({
             success: false,
-            message: "Only HTTP or HTTPS image URLs are allowed.",
+            message: "Failed to fetch product.",
           });
         }
+      },
+    );
 
-        const importedImage = await uploadToImgBB(imageLink.trim());
-        uploadedImageUrls.push(importedImage);
-      }
+    // UPDATE MANAGER PRODUCT
 
-      const finalImages = [
-        ...retainedImages,
-        ...uploadedImageUrls,
-      ];
+    app.patch(
+      "/manager/products/:id",
+      verifyToken,
+      verifyRole("store_manager"),
+      upload.array("images", 5),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
 
-      if (finalImages.length === 0) {
-        return res.status(400).json({
-          success: false,
-          message: "At least one product image is required.",
-        });
-      }
+          if (!isValidObjectId(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid product ID.",
+            });
+          }
 
-      const discountPrice =
-        discountPercentage > 0
-          ? Number(
-              (
-                regularPrice -
-                (regularPrice * discountPercentage) / 100
-              ).toFixed(2),
-            )
-          : null;
+          const existingProduct = await productsCollection.findOne({
+            _id: new ObjectId(id),
+            managerId: req.user.id,
+          });
 
-      const updatedProduct = {
-        name: name.trim(),
-        image: finalImages[0],
-        images: finalImages,
-        category,
-        price: regularPrice,
-        discount: discountPercentage,
-        discountPrice,
-        unit,
-        stock: stockQuantity,
-        shortDescription: shortDescription.trim(),
-        description: description?.trim() || "",
-        updatedAt: new Date(),
-      };
+          if (!existingProduct) {
+            return res.status(404).json({
+              success: false,
+              message: "Product not found.",
+            });
+          }
 
-      await productsCollection.updateOne(
-        {
-          _id: new ObjectId(id),
-          managerId: req.user.id,
-        },
-        { $set: updatedProduct },
-      );
+          const {
+            name,
+            category,
+            price,
+            discount,
+            unit,
+            availability,
+            shortDescription,
+            description,
+          } = req.body;
 
-      res.status(200).json({
-        success: true,
-        message: "Product updated successfully.",
-        product: {
-          ...existingProduct,
-          ...updatedProduct,
-        },
-      });
-    } catch (error) {
-      console.error("UPDATE MANAGER PRODUCT ERROR:", error);
-      res.status(500).json({
-        success: false,
-        message: error.message || "Failed to update product.",
-      });
-    }
-  },
-);
+          const validation = validateProductData({
+            name,
+            category,
+            price,
+            discount,
+            unit,
+            availability,
+            shortDescription,
+          });
 
-// GET Manager Assigned Store
-app.get(
-  "/manager/store",
-  verifyToken,
-  verifyRole("store_manager"),
-  async (req, res) => {
-    try {
-      const store = await storesCollection.findOne({
-        managerId: req.user.id,
-      });
+          if (!validation.valid) {
+            return res.status(400).json({
+              success: false,
+              message: validation.message,
+            });
+          }
 
-      if (!store) {
-        return res.status(404).json({
-          success: false,
-          message: "No store is assigned to your account.",
-        });
-      }
+          const { regularPrice, discountPercentage } = validation;
 
-      res.status(200).json({
-        success: true,
-        store,
-      });
-    } catch (error) {
-      console.error("GET MANAGER STORE ERROR:", error);
+          const requestedRetainedImages = normalizeArray(
+            req.body.existingImages,
+          );
 
-      res.status(500).json({
-        success: false,
-        message: "Failed to fetch store information.",
-      });
-    }
-  },
-);
+          const oldImages =
+            existingProduct.images || [existingProduct.image].filter(Boolean);
 
-app.patch(
-  "/manager/store",
-  verifyToken,
-  verifyRole("store_manager"),
-  async (req, res) => {
-    try {
-      const { storeName, description, address, phone, email } = req.body;
+          const retainedImages = requestedRetainedImages.filter((image) =>
+            oldImages.includes(image),
+          );
 
-      if (!storeName?.trim()) {
-        return res.status(400).json({
-          success: false,
-          message: "Store name is required.",
-        });
-      }
+          const uploadedFiles = req.files || [];
+          const imageUrls = normalizeArray(req.body.imageUrls);
 
-      const result = await storesCollection.updateOne(
-        { managerId: req.user.id },
-        {
-          $set: {
-            storeName: storeName.trim(),
+          if (
+            retainedImages.length + uploadedFiles.length + imageUrls.length >
+            5
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Maximum 5 images are allowed.",
+            });
+          }
+
+          const finalImages = await processProductImages({
+            uploadedFiles,
+            imageUrls,
+            retainedImages,
+          });
+
+          if (finalImages.length === 0) {
+            return res.status(400).json({
+              success: false,
+              message: "At least one product image is required.",
+            });
+          }
+
+          const discountPrice = calculateDiscountPrice(
+            regularPrice,
+            discountPercentage,
+          );
+
+          const updatedProduct = {
+            name: name.trim(),
+            image: finalImages[0],
+            images: finalImages,
+            category: category.trim(),
+            price: regularPrice,
+            discount: discountPercentage,
+            discountPrice,
+            unit: unit.trim(),
+            availability: validation.availability,
+            shortDescription: shortDescription.trim(),
             description: description?.trim() || "",
-            address: address?.trim() || "",
-            phone: phone?.trim() || "",
-            email: email?.trim() || "",
+
+            // Editing a product requires admin re-approval.
+            approvalStatus: "pending",
+            adminNote: "",
+            approvedAt: null,
+            approvedBy: null,
+
             updatedAt: new Date(),
-          },
-        },
-      );
+          };
 
-      if (result.matchedCount === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "No assigned store found.",
-        });
-      }
+          await productsCollection.updateOne(
+            {
+              _id: new ObjectId(id),
+              managerId: req.user.id,
+            },
+            {
+              $set: updatedProduct,
+            },
+          );
 
-      const updatedStore = await storesCollection.findOne({
-        managerId: req.user.id,
-      });
+          const savedProduct = await productsCollection.findOne({
+            _id: new ObjectId(id),
+          });
 
-      res.status(200).json({
-        success: true,
-        message: "Store updated successfully.",
-        store: updatedStore,
-      });
-    } catch (error) {
-      console.error("UPDATE MANAGER STORE ERROR:", error);
+          res.status(200).json({
+            success: true,
+            message: "Product updated and submitted for re-approval.",
+            product: savedProduct,
+          });
+        } catch (error) {
+          console.error("UPDATE MANAGER PRODUCT ERROR:", error);
 
-      res.status(500).json({
-        success: false,
-        message: "Failed to update store.",
-      });
-    }
-  },
-);
-    // 1. Upload image from computer
+          res.status(500).json({
+            success: false,
+            message: error.message || "Failed to update product.",
+          });
+        }
+      },
+    );
+
+    // DELETE MANAGER PRODUCT
+
+    app.delete(
+      "/manager/products/:id",
+      verifyToken,
+      verifyRole("store_manager"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!isValidObjectId(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid product ID.",
+            });
+          }
+
+          const result = await productsCollection.deleteOne({
+            _id: new ObjectId(id),
+            managerId: req.user.id,
+          });
+
+          if (result.deletedCount === 0) {
+            return res.status(404).json({
+              success: false,
+              message:
+                "Product not found or you are not authorized to delete it.",
+            });
+          }
+
+          res.status(200).json({
+            success: true,
+            message: "Product deleted successfully.",
+          });
+        } catch (error) {
+          console.error("DELETE MANAGER PRODUCT ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to delete product.",
+          });
+        }
+      },
+    );
+
+    // ==================================================
+    // 9. MANAGER STORE ROUTES
+    // ==================================================
+
+    // GET ASSIGNED STORE
+
+    app.get(
+      "/manager/store",
+      verifyToken,
+      verifyRole("store_manager"),
+      async (req, res) => {
+        try {
+          const store = await getAssignedStore(req.user.id);
+
+          if (!store) {
+            return res.status(404).json({
+              success: false,
+              message: "No store is assigned to your account.",
+            });
+          }
+
+          res.status(200).json({
+            success: true,
+            store,
+          });
+        } catch (error) {
+          console.error("GET MANAGER STORE ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to fetch store information.",
+          });
+        }
+      },
+    );
+
+    // UPDATE ASSIGNED STORE
+
+    app.patch(
+      "/manager/store",
+      verifyToken,
+      verifyRole("store_manager"),
+      async (req, res) => {
+        try {
+          const { storeName, description, address, phone, email } = req.body;
+
+          if (!storeName?.trim()) {
+            return res.status(400).json({
+              success: false,
+              message: "Store name is required.",
+            });
+          }
+
+          const result = await storesCollection.updateOne(
+            { managerId: req.user.id },
+            {
+              $set: {
+                storeName: storeName.trim(),
+                description: description?.trim() || "",
+                address: address?.trim() || "",
+                phone: phone?.trim() || "",
+                email: email?.trim() || "",
+                updatedAt: new Date(),
+              },
+            },
+          );
+
+          if (result.matchedCount === 0) {
+            return res.status(404).json({
+              success: false,
+              message: "No assigned store found.",
+            });
+          }
+
+          const updatedStore = await getAssignedStore(req.user.id);
+
+          res.status(200).json({
+            success: true,
+            message: "Store updated successfully.",
+            store: updatedStore,
+          });
+        } catch (error) {
+          console.error("UPDATE MANAGER STORE ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to update store.",
+          });
+        }
+      },
+    );
+
+    // ==================================================
+    // 10. PROFILE IMAGE ROUTES
+    // ==================================================
+
+    // UPLOAD PROFILE IMAGE FROM COMPUTER
+
     app.post(
       "/profile/upload-image",
       verifyToken,
@@ -833,7 +925,6 @@ app.patch(
           }
 
           const base64Image = req.file.buffer.toString("base64");
-
           const imageUrl = await uploadToImgBB(base64Image);
 
           await saveProfileImage(req.user.id, imageUrl);
@@ -854,37 +945,20 @@ app.patch(
       },
     );
 
-    // 2. Import image from URL and upload to ImgBB
+    // IMPORT PROFILE IMAGE FROM URL
+
     app.post("/profile/upload-image-url", verifyToken, async (req, res) => {
       try {
         const { imageUrl } = req.body;
 
-        if (!imageUrl || typeof imageUrl !== "string") {
+        if (typeof imageUrl !== "string" || !isValidHttpUrl(imageUrl.trim())) {
           return res.status(400).json({
             success: false,
-            message: "Please provide an image URL.",
+            message: "Please provide a valid HTTP or HTTPS image URL.",
           });
         }
 
-        let parsedUrl;
-
-        try {
-          parsedUrl = new URL(imageUrl);
-        } catch {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid image URL.",
-          });
-        }
-
-        if (!["http:", "https:"].includes(parsedUrl.protocol)) {
-          return res.status(400).json({
-            success: false,
-            message: "Only HTTP and HTTPS image URLs are allowed.",
-          });
-        }
-
-        const uploadedImageUrl = await uploadToImgBB(imageUrl);
+        const uploadedImageUrl = await uploadToImgBB(imageUrl.trim());
 
         await saveProfileImage(req.user.id, uploadedImageUrl);
 
@@ -903,18 +977,18 @@ app.patch(
       }
     });
 
-    console.log("MongoDB Connected Successfully!");
+    // ==================================================
+    // 11. PUBLIC PRODUCT ROUTES
+    // ==================================================
 
-    // Root Route
-    app.get("/", (req, res) => {
-      res.send("Nature Avenue CRUD server is running!");
-    });
+    // GET APPROVED PRODUCTS ONLY
 
-    // Get All Products
     app.get("/products", async (req, res) => {
       try {
         const products = await productsCollection
-          .find()
+          .find({
+            approvalStatus: "approved",
+          })
           .sort({ _id: -1 })
           .toArray();
 
@@ -923,29 +997,34 @@ app.patch(
         console.error("GET PRODUCTS ERROR:", error);
 
         res.status(500).json({
-          message: "Failed to fetch products",
+          success: false,
+          message: "Failed to fetch products.",
         });
       }
     });
 
-    // Get Single Product
+    // GET SINGLE APPROVED PRODUCT ONLY
+
     app.get("/products/:id", async (req, res) => {
       try {
         const { id } = req.params;
 
-        if (!ObjectId.isValid(id)) {
+        if (!isValidObjectId(id)) {
           return res.status(400).json({
-            message: "Invalid product ID",
+            success: false,
+            message: "Invalid product ID.",
           });
         }
 
         const product = await productsCollection.findOne({
           _id: new ObjectId(id),
+          approvalStatus: "approved",
         });
 
         if (!product) {
           return res.status(404).json({
-            message: "Product not found",
+            success: false,
+            message: "Product not found.",
           });
         }
 
@@ -954,12 +1033,859 @@ app.patch(
         console.error("GET SINGLE PRODUCT ERROR:", error);
 
         res.status(500).json({
-          message: "Failed to fetch product",
+          success: false,
+          message: "Failed to fetch product.",
         });
       }
     });
 
-    // Admin Dashboard Statistics
+    // ==================================================
+    // 12. REVIEW ROUTES
+    // ==================================================
+
+    // GET PRODUCT REVIEWS
+
+    app.get("/products/:id/reviews", async (req, res) => {
+      try {
+        const { id } = req.params;
+
+        if (!isValidObjectId(id)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid product ID.",
+          });
+        }
+
+        const reviews = await reviewsCollection
+          .find({ productId: id })
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        res.status(200).json({
+          success: true,
+          reviews,
+        });
+      } catch (error) {
+        console.error("GET REVIEWS ERROR:", error);
+
+        res.status(500).json({
+          success: false,
+          message: "Failed to fetch reviews.",
+        });
+      }
+    });
+
+    // ADD PRODUCT REVIEW
+
+    app.post(
+      "/products/:id/reviews",
+      verifyToken,
+      verifyRole("customer"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+          const { rating, comment } = req.body;
+
+          if (!isValidObjectId(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid product ID.",
+            });
+          }
+
+          const numericRating = Number(rating);
+
+          if (
+            !Number.isInteger(numericRating) ||
+            numericRating < 1 ||
+            numericRating > 5
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Rating must be between 1 and 5.",
+            });
+          }
+
+          if (typeof comment !== "string" || !comment.trim()) {
+            return res.status(400).json({
+              success: false,
+              message: "Review comment is required.",
+            });
+          }
+
+          const product = await productsCollection.findOne({
+            _id: new ObjectId(id),
+            approvalStatus: "approved",
+          });
+
+          if (!product) {
+            return res.status(404).json({
+              success: false,
+              message: "Product not found.",
+            });
+          }
+
+          const deliveredOrders = await ordersCollection
+            .find({
+              customerId: req.user.id,
+              status: "delivered",
+            })
+            .toArray();
+
+          const hasPurchased = deliveredOrders.some((order) =>
+            (order.items || []).some((item) => {
+              const itemId =
+                item.productId || item.product?._id || item._id || item.id;
+
+              return String(itemId) === id;
+            }),
+          );
+
+          if (!hasPurchased) {
+            return res.status(403).json({
+              success: false,
+              message: "You can review only products from delivered orders.",
+            });
+          }
+
+          const review = {
+            productId: id,
+            customerId: req.user.id,
+            customerName: req.user.name || "Customer",
+            rating: numericRating,
+            comment: comment.trim(),
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          };
+
+          const result = await reviewsCollection.insertOne(review);
+
+          await updateProductRating(id);
+
+          res.status(201).json({
+            success: true,
+            message: "Review submitted successfully.",
+            review: {
+              ...review,
+              _id: result.insertedId,
+            },
+          });
+        } catch (error) {
+          if (error.code === 11000) {
+            return res.status(409).json({
+              success: false,
+              message: "You have already reviewed this product.",
+            });
+          }
+
+          console.error("ADD REVIEW ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to submit review.",
+          });
+        }
+      },
+    );
+
+    // UPDATE OWN REVIEW
+
+    app.patch(
+      "/reviews/:id",
+      verifyToken,
+      verifyRole("customer"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+          const { rating, comment } = req.body;
+
+          if (!isValidObjectId(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid review ID.",
+            });
+          }
+
+          const numericRating = Number(rating);
+
+          if (
+            !Number.isInteger(numericRating) ||
+            numericRating < 1 ||
+            numericRating > 5 ||
+            typeof comment !== "string" ||
+            !comment.trim()
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Please provide a valid rating and comment.",
+            });
+          }
+
+          const existingReview = await reviewsCollection.findOne({
+            _id: new ObjectId(id),
+            customerId: req.user.id,
+          });
+
+          if (!existingReview) {
+            return res.status(404).json({
+              success: false,
+              message: "Review not found.",
+            });
+          }
+
+          await reviewsCollection.updateOne(
+            {
+              _id: new ObjectId(id),
+              customerId: req.user.id,
+            },
+            {
+              $set: {
+                rating: numericRating,
+                comment: comment.trim(),
+                updatedAt: new Date(),
+              },
+            },
+          );
+
+          const updatedReview = await reviewsCollection.findOne({
+            _id: new ObjectId(id),
+          });
+
+          await updateProductRating(existingReview.productId);
+
+          res.status(200).json({
+            success: true,
+            message: "Review updated successfully.",
+            review: updatedReview,
+          });
+        } catch (error) {
+          console.error("UPDATE REVIEW ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to update review.",
+          });
+        }
+      },
+    );
+
+    // DELETE OWN REVIEW
+
+    app.delete(
+      "/reviews/:id",
+      verifyToken,
+      verifyRole("customer"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!isValidObjectId(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid review ID.",
+            });
+          }
+
+          const review = await reviewsCollection.findOne({
+            _id: new ObjectId(id),
+            customerId: req.user.id,
+          });
+
+          if (!review) {
+            return res.status(404).json({
+              success: false,
+              message: "Review not found.",
+            });
+          }
+
+          await reviewsCollection.deleteOne({
+            _id: new ObjectId(id),
+            customerId: req.user.id,
+          });
+
+          await updateProductRating(review.productId);
+
+          res.status(200).json({
+            success: true,
+            message: "Review deleted successfully.",
+          });
+        } catch (error) {
+          console.error("DELETE REVIEW ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to delete review.",
+          });
+        }
+      },
+    );
+
+    // ==================================================
+    // 13. ADMIN PRODUCT APPROVAL ROUTES
+    // ==================================================
+
+    // GET ALL PRODUCTS FOR ADMIN
+
+    app.get(
+      "/admin/products",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const { status, search } = req.query;
+
+          const query = {};
+
+          if (status && ["pending", "approved", "rejected"].includes(status)) {
+            query.approvalStatus = status;
+          }
+
+          if (search?.trim()) {
+            query.name = {
+              $regex: search.trim(),
+              $options: "i",
+            };
+          }
+
+          const products = await productsCollection
+            .aggregate([
+              { $match: query },
+              {
+                $lookup: {
+                  from: "stores",
+                  localField: "storeId",
+                  foreignField: "_id",
+                  as: "store",
+                },
+              },
+              {
+                $unwind: {
+                  path: "$store",
+                  preserveNullAndEmptyArrays: true,
+                },
+              },
+              { $sort: { createdAt: -1 } },
+            ])
+            .toArray();
+
+          res.status(200).json({
+            success: true,
+            products,
+          });
+        } catch (error) {
+          console.error("ADMIN GET PRODUCTS ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to fetch products.",
+          });
+        }
+      },
+    );
+
+    // APPROVE, REJECT OR UNAPPROVE PRODUCT
+
+    app.patch(
+      "/admin/products/:id/approval",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+          const { approvalStatus, adminNote } = req.body;
+
+          // Validate product ID
+          if (!isValidObjectId(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid product ID.",
+            });
+          }
+
+          // Validate approval status
+          if (!["approved", "rejected", "pending"].includes(approvalStatus)) {
+            return res.status(400).json({
+              success: false,
+              message: "Status must be approved, rejected or pending.",
+            });
+          }
+
+          // Rejection reason is mandatory
+          if (
+            approvalStatus === "rejected" &&
+            (typeof adminNote !== "string" || !adminNote.trim())
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Please provide a rejection reason.",
+            });
+          }
+
+          // Check product existence
+          const existingProduct = await productsCollection.findOne({
+            _id: new ObjectId(id),
+          });
+
+          if (!existingProduct) {
+            return res.status(404).json({
+              success: false,
+              message: "Product not found.",
+            });
+          }
+
+          // Prepare update data
+          const updateData = {
+            approvalStatus,
+
+            adminNote: approvalStatus === "rejected" ? adminNote.trim() : "",
+
+            approvedAt: approvalStatus === "approved" ? new Date() : null,
+
+            approvedBy: approvalStatus === "approved" ? req.user.id : null,
+
+            updatedAt: new Date(),
+          };
+
+          // Update product
+          await productsCollection.updateOne(
+            { _id: new ObjectId(id) },
+            {
+              $set: updateData,
+            },
+          );
+
+          // Get updated product
+          const updatedProduct = await productsCollection.findOne({
+            _id: new ObjectId(id),
+          });
+
+          return res.status(200).json({
+            success: true,
+            message:
+              approvalStatus === "approved"
+                ? "Product approved successfully."
+                : approvalStatus === "rejected"
+                  ? "Product rejected successfully."
+                  : "Product moved to pending successfully.",
+            product: updatedProduct,
+          });
+        } catch (error) {
+          console.error("PRODUCT APPROVAL ERROR:", error);
+
+          return res.status(500).json({
+            success: false,
+            message: "Failed to update product approval.",
+          });
+        }
+      },
+    );
+
+    // ==================================================
+    // 14. ADMIN USER MANAGEMENT ROUTES
+    // ==================================================
+
+    // GET ALL USERS
+
+    app.get(
+      "/admin/users",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const users = await usersCollection
+            .find(
+              {},
+              {
+                projection: {
+                  id: 1,
+                  name: 1,
+                  email: 1,
+                  image: 1,
+                  role: 1,
+                  phone: 1,
+                  createdAt: 1,
+                  isActive: 1,
+                },
+              },
+            )
+            .sort({ createdAt: -1 })
+            .toArray();
+
+          const formattedUsers = users.map((user) => ({
+            id: user.id || user._id.toString(),
+            _id: user._id,
+            name: user.name || "Unknown User",
+            email: user.email || "",
+            image: user.image || "",
+            role: user.role || "customer",
+            phone: user.phone || "",
+            createdAt: user.createdAt || null,
+            isActive: user.isActive !== false,
+          }));
+
+          res.status(200).json({
+            success: true,
+            users: formattedUsers,
+          });
+        } catch (error) {
+          console.error("ADMIN GET USERS ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to fetch users.",
+          });
+        }
+      },
+    );
+
+    // ACTIVATE / DEACTIVATE STORE MANAGER
+
+    app.patch(
+      "/admin/users/:id/status",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+          const { isActive } = req.body;
+
+          if (typeof isActive !== "boolean") {
+            return res.status(400).json({
+              success: false,
+              message: "isActive must be a boolean value.",
+            });
+          }
+
+          // Find user by Better Auth ID or MongoDB ObjectId.
+          const conditions = [{ id }, { _id: id }];
+
+          if (isValidObjectId(id)) {
+            conditions.push({ _id: new ObjectId(id) });
+          }
+
+          const existingUser = await usersCollection.findOne({
+            $or: conditions,
+          });
+
+          if (!existingUser) {
+            return res.status(404).json({
+              success: false,
+              message: "User not found.",
+            });
+          }
+
+          // Only store managers can be activated/deactivated.
+          if (existingUser.role !== "store_manager") {
+            return res.status(403).json({
+              success: false,
+              message: "Only store managers can be updated.",
+            });
+          }
+
+          const userSelector = existingUser._id
+            ? { _id: existingUser._id }
+            : { id: existingUser.id };
+
+          await usersCollection.updateOne(userSelector, {
+            $set: {
+              isActive,
+              updatedAt: new Date(),
+            },
+          });
+
+          res.status(200).json({
+            success: true,
+            message: isActive
+              ? "Store manager activated successfully."
+              : "Store manager deactivated successfully.",
+            user: {
+              id: existingUser.id || existingUser._id.toString(),
+              isActive,
+            },
+          });
+        } catch (error) {
+          console.error("ADMIN UPDATE USER STATUS ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to update user status.",
+          });
+        }
+      },
+    );
+
+    // ==========================================
+    // ADMIN: DELETE PRODUCT
+    // ==========================================
+    app.delete(
+      "/admin/products/:id",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!ObjectId.isValid(id)) {
+            return res.status(400).send({
+              success: false,
+              message: "Invalid product ID.",
+            });
+          }
+
+          const result = await productsCollection.deleteOne({
+            _id: new ObjectId(id),
+          });
+
+          if (!result.deletedCount) {
+            return res.status(404).send({
+              success: false,
+              message: "Product not found.",
+            });
+          }
+
+          res.send({
+            success: true,
+            message: "Product deleted successfully.",
+          });
+        } catch (error) {
+          console.error("Admin delete product error:", error);
+
+          res.status(500).send({
+            success: false,
+            message: "Failed to delete product.",
+          });
+        }
+      },
+    );
+
+    // DELETE USER (ADMIN ONLY)
+    app.delete(
+      "/admin/users/:id",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!id) {
+            return res.status(400).send({
+              success: false,
+              message: "User ID is required.",
+            });
+          }
+
+          const user = await usersCollection.findOne({
+            $or: [
+              { id },
+              ...(ObjectId.isValid(id) ? [{ _id: new ObjectId(id) }] : []),
+            ],
+          });
+
+          if (!user) {
+            return res.status(404).send({
+              success: false,
+              message: "User not found.",
+            });
+          }
+
+          // Never allow deleting admin accounts
+          if (user.role === "admin") {
+            return res.status(403).send({
+              success: false,
+              message: "Admin accounts cannot be deleted.",
+            });
+          }
+
+          const result = await usersCollection.deleteOne({
+            _id: user._id,
+          });
+
+          if (!result.deletedCount) {
+            return res.status(400).send({
+              success: false,
+              message: "Failed to delete user.",
+            });
+          }
+
+          res.send({
+            success: true,
+            message: "User deleted successfully.",
+          });
+        } catch (error) {
+          console.error("Delete user error:", error);
+
+          res.status(500).send({
+            success: false,
+            message: "Failed to delete user.",
+          });
+        }
+      },
+    );
+
+    // ==========================================
+    // ADMIN: GET ALL STORES
+    // ==========================================
+    app.get(
+      "/admin/stores",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const stores = await storesCollection
+            .find({})
+            .sort({ _id: -1 })
+            .toArray();
+
+          const users = await usersCollection.find({}).toArray();
+          const products = await productsCollection.find({}).toArray();
+
+          const formattedStores = stores.map((store) => {
+            const manager = users.find(
+              (user) => String(user.id || user._id) === String(store.managerId),
+            );
+
+            const storeName = store.storeName || store.name || "Unnamed Store";
+
+            // Existing products are associated with a store by storeName.
+            const productCount = products.filter(
+              (product) => product.storeName === storeName,
+            ).length;
+
+            return {
+              id: store._id.toString(),
+              storeName,
+              description: store.description || "",
+              address: store.address || "",
+              phone: store.phone || "",
+              email: store.email || "",
+              managerId: store.managerId || "",
+              managerName: manager?.name || "Not assigned",
+              managerEmail: manager?.email || "",
+              managerImage: manager?.image || "",
+              productCount,
+              isActive: store.isActive !== false,
+              updatedAt: store.updatedAt || store.createdAt || null,
+            };
+          });
+
+          res.send({
+            success: true,
+            stores: formattedStores,
+          });
+        } catch (error) {
+          console.error("Admin get stores error:", error);
+          res.status(500).send({
+            success: false,
+            message: "Failed to fetch stores.",
+          });
+        }
+      },
+    );
+
+    // ==========================================
+    // ADMIN: UPDATE STORE STATUS
+    // ==========================================
+    app.patch(
+      "/admin/stores/:id/status",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+          const { isActive } = req.body;
+
+          if (!ObjectId.isValid(id)) {
+            return res.status(400).send({
+              success: false,
+              message: "Invalid store ID.",
+            });
+          }
+
+          if (typeof isActive !== "boolean") {
+            return res.status(400).send({
+              success: false,
+              message: "isActive must be true or false.",
+            });
+          }
+
+          const result = await storesCollection.updateOne(
+            { _id: new ObjectId(id) },
+            {
+              $set: {
+                isActive,
+                updatedAt: new Date(),
+              },
+            },
+          );
+
+          if (!result.matchedCount) {
+            return res.status(404).send({
+              success: false,
+              message: "Store not found.",
+            });
+          }
+
+          res.send({
+            success: true,
+            message: `Store ${isActive ? "activated" : "deactivated"} successfully.`,
+          });
+        } catch (error) {
+          console.error("Admin update store status error:", error);
+          res.status(500).send({
+            success: false,
+            message: "Failed to update store status.",
+          });
+        }
+      },
+    );
+
+    // ==========================================
+    // ADMIN: DELETE STORE
+    // ==========================================
+    app.delete(
+      "/admin/stores/:id",
+      verifyToken,
+      verifyRole("admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!ObjectId.isValid(id)) {
+            return res.status(400).send({
+              success: false,
+              message: "Invalid store ID.",
+            });
+          }
+
+          const result = await storesCollection.deleteOne({
+            _id: new ObjectId(id),
+          });
+
+          if (!result.deletedCount) {
+            return res.status(404).send({
+              success: false,
+              message: "Store not found.",
+            });
+          }
+
+          res.send({
+            success: true,
+            message: "Store deleted successfully.",
+          });
+        } catch (error) {
+          console.error("Admin delete store error:", error);
+          res.status(500).send({
+            success: false,
+            message: "Failed to delete store.",
+          });
+        }
+      },
+    );
+
+    // ==================================================
+    // 14. ADMIN DASHBOARD
+    // ==================================================
+
     app.get(
       "/admin/dashboard",
       verifyToken,
@@ -971,6 +1897,9 @@ app.patch(
             totalManagers,
             totalStores,
             totalProducts,
+            pendingProducts,
+            approvedProducts,
+            rejectedProducts,
             totalOrders,
             pendingOrders,
             deliveredOrders,
@@ -980,16 +1909,26 @@ app.patch(
             usersCollection.countDocuments({ role: "store_manager" }),
             storesCollection.countDocuments(),
             productsCollection.countDocuments(),
+
+            productsCollection.countDocuments({
+              approvalStatus: "pending",
+            }),
+
+            productsCollection.countDocuments({
+              approvalStatus: "approved",
+            }),
+
+            productsCollection.countDocuments({
+              approvalStatus: "rejected",
+            }),
+
             ordersCollection.countDocuments(),
             ordersCollection.countDocuments({ status: "pending" }),
             ordersCollection.countDocuments({ status: "delivered" }),
+
             transactionsCollection
               .aggregate([
-                {
-                  $match: {
-                    status: "success",
-                  },
-                },
+                { $match: { status: "success" } },
                 {
                   $group: {
                     _id: null,
@@ -1007,6 +1946,9 @@ app.patch(
               totalManagers,
               totalStores,
               totalProducts,
+              pendingProducts,
+              approvedProducts,
+              rejectedProducts,
               totalOrders,
               pendingOrders,
               deliveredOrders,
@@ -1018,44 +1960,199 @@ app.patch(
 
           res.status(500).json({
             success: false,
-            message: "Failed to load admin dashboard statistics",
+            message: "Failed to load admin dashboard statistics.",
           });
         }
       },
     );
 
-    // Store Manager Dashboard Test
+    // ==================================================
+    // 15. STORE MANAGER DASHBOARD
+    // ==================================================
+
     app.get(
       "/manager/dashboard",
       verifyToken,
       verifyRole("store_manager"),
-      (req, res) => {
-        res.json({
-          message: "Welcome to Store Manager Dashboard",
-          user: req.user,
-        });
+      async (req, res) => {
+        try {
+          const store = await getAssignedStore(req.user.id);
+
+          if (!store) {
+            return res.status(404).json({
+              success: false,
+              message: "No store is assigned to your account.",
+            });
+          }
+
+          const [
+            totalProducts,
+            availableProducts,
+            unavailableProducts,
+            pendingProducts,
+            approvedProducts,
+            rejectedProducts,
+          ] = await Promise.all([
+            productsCollection.countDocuments({
+              managerId: req.user.id,
+            }),
+
+            productsCollection.countDocuments({
+              managerId: req.user.id,
+              availability: { $ne: false },
+            }),
+
+            productsCollection.countDocuments({
+              managerId: req.user.id,
+              availability: false,
+            }),
+
+            productsCollection.countDocuments({
+              managerId: req.user.id,
+              approvalStatus: "pending",
+            }),
+
+            productsCollection.countDocuments({
+              managerId: req.user.id,
+              approvalStatus: "approved",
+            }),
+
+            productsCollection.countDocuments({
+              managerId: req.user.id,
+              approvalStatus: "rejected",
+            }),
+          ]);
+
+          res.status(200).json({
+            success: true,
+            message: "Welcome to Store Manager Dashboard.",
+            user: req.user,
+            store,
+            statistics: {
+              totalProducts,
+              availableProducts,
+              unavailableProducts,
+              pendingProducts,
+              approvedProducts,
+              rejectedProducts,
+            },
+          });
+        } catch (error) {
+          console.error("MANAGER DASHBOARD ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to load manager dashboard.",
+          });
+        }
       },
     );
 
-    // Customer Dashboard Test
+    // ==================================================
+    // 16. CUSTOMER DASHBOARD
+    // ==================================================
+
     app.get(
       "/customer/dashboard",
       verifyToken,
       verifyRole("customer"),
-      (req, res) => {
-        res.json({
-          message: "Welcome to Customer Dashboard",
-          user: req.user,
-        });
+      async (req, res) => {
+        try {
+          const [totalOrders, pendingOrders, deliveredOrders] =
+            await Promise.all([
+              ordersCollection.countDocuments({
+                customerId: req.user.id,
+              }),
+
+              ordersCollection.countDocuments({
+                customerId: req.user.id,
+                status: "pending",
+              }),
+
+              ordersCollection.countDocuments({
+                customerId: req.user.id,
+                status: "delivered",
+              }),
+            ]);
+
+          res.status(200).json({
+            success: true,
+            message: "Welcome to Customer Dashboard.",
+            user: req.user,
+            statistics: {
+              totalOrders,
+              pendingOrders,
+              deliveredOrders,
+            },
+          });
+        } catch (error) {
+          console.error("CUSTOMER DASHBOARD ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to load customer dashboard.",
+          });
+        }
       },
     );
 
+    // ==================================================
+    // 17. ERROR HANDLING
+    // ==================================================
+
+    app.use((err, req, res, next) => {
+      console.error("SERVER ERROR:", err);
+
+      if (err instanceof multer.MulterError) {
+        if (err.code === "LIMIT_FILE_SIZE") {
+          return res.status(400).json({
+            success: false,
+            message: "Image size must not exceed 5MB.",
+          });
+        }
+
+        if (err.code === "LIMIT_UNEXPECTED_FILE") {
+          return res.status(400).json({
+            success: false,
+            message: "Maximum 5 images are allowed.",
+          });
+        }
+
+        return res.status(400).json({
+          success: false,
+          message: err.message,
+        });
+      }
+
+      if (err.message?.includes("Only JPG, PNG and WEBP")) {
+        return res.status(400).json({
+          success: false,
+          message: err.message,
+        });
+      }
+
+      res.status(500).json({
+        success: false,
+        message: "Something went wrong on the server.",
+      });
+    });
+
+    // ==================================================
+    // 18. START SERVER
+    // ==================================================
+
     app.listen(port, () => {
-      console.log(`Server running on port ${port}`);
+      console.log(`Nature Avenue server running on port ${port}`);
+      console.log(`Local URL: http://localhost:${port}`);
     });
   } catch (error) {
     console.error("Database connection failed:", error);
+    process.exit(1);
   }
 }
+
+// ==================================================
+// 19. RUN APPLICATION
+// ==================================================
 
 run();
