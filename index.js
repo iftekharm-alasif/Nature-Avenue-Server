@@ -1,8 +1,10 @@
 
 require("dotenv").config();
 
+const { verifyToken, verifyRole } = require("./middleware/verifyToken");
 const express = require("express");
 const cors = require("cors");
+
 const {
   MongoClient,
   ServerApiVersion,
@@ -15,7 +17,6 @@ const port = process.env.PORT || 5000;
 app.use(cors());
 app.use(express.json());
 
-// MongoDB Connection
 const client = new MongoClient(process.env.MONGODB_URL, {
   serverApi: {
     version: ServerApiVersion.v1,
@@ -30,8 +31,11 @@ async function run() {
 
     const db = client.db("NatureAvenue");
 
-    // Collections
     const productsCollection = db.collection("products");
+    const usersCollection = db.collection("user");
+const storesCollection = db.collection("stores");
+const ordersCollection = db.collection("orders");
+const transactionsCollection = db.collection("transactions");
 
     console.log("MongoDB Connected Successfully!");
 
@@ -54,7 +58,6 @@ async function run() {
 
         res.status(500).json({
           message: "Failed to fetch products",
-          error: error.message,
         });
       }
     });
@@ -86,16 +89,102 @@ async function run() {
 
         res.status(500).json({
           message: "Failed to fetch product",
-          error: error.message,
         });
       }
     });
 
-    // Start Server
+// Admin Dashboard Statistics
+app.get(
+  "/admin/dashboard",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const [
+        totalCustomers,
+        totalManagers,
+        totalStores,
+        totalProducts,
+        totalOrders,
+        pendingOrders,
+        deliveredOrders,
+        revenueResult,
+      ] = await Promise.all([
+        usersCollection.countDocuments({ role: "customer" }),
+        usersCollection.countDocuments({ role: "store_manager" }),
+        storesCollection.countDocuments(),
+        productsCollection.countDocuments(),
+        ordersCollection.countDocuments(),
+        ordersCollection.countDocuments({ status: "pending" }),
+        ordersCollection.countDocuments({ status: "delivered" }),
+        transactionsCollection.aggregate([
+          {
+            $match: {
+              status: "success",
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              total: { $sum: "$amount" },
+            },
+          },
+        ]).toArray(),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        statistics: {
+          totalCustomers,
+          totalManagers,
+          totalStores,
+          totalProducts,
+          totalOrders,
+          pendingOrders,
+          deliveredOrders,
+          totalRevenue: revenueResult[0]?.total || 0,
+        },
+      });
+    } catch (error) {
+      console.error("ADMIN DASHBOARD ERROR:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to load admin dashboard statistics",
+      });
+    }
+  }
+);
+
+    // Store Manager Dashboard Test
+    app.get(
+      "/manager/dashboard",
+      verifyToken,
+      verifyRole("store_manager"),
+      (req, res) => {
+        res.json({
+          message: "Welcome to Store Manager Dashboard",
+          user: req.user,
+        });
+      }
+    );
+
+    // Customer Dashboard Test
+    app.get(
+      "/customer/dashboard",
+      verifyToken,
+      verifyRole("customer"),
+      (req, res) => {
+        res.json({
+          message: "Welcome to Customer Dashboard",
+          user: req.user,
+        });
+      }
+    );
+
     app.listen(port, () => {
       console.log(`Server running on port ${port}`);
     });
-
   } catch (error) {
     console.error("Database connection failed:", error);
   }
