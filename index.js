@@ -502,6 +502,233 @@ app.delete(
     }
   },
 );
+
+// GET Single Manager Product
+app.get(
+  "/manager/products/:id",
+  verifyToken,
+  verifyRole("store_manager"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product ID.",
+        });
+      }
+
+      const product = await productsCollection.findOne({
+        _id: new ObjectId(id),
+        managerId: req.user.id,
+      });
+
+      if (!product) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found.",
+        });
+      }
+
+      res.status(200).json({ success: true, product });
+    } catch (error) {
+      console.error("GET MANAGER PRODUCT ERROR:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to fetch product.",
+      });
+    }
+  },
+);
+
+// UPDATE Manager Product
+app.patch(
+  "/manager/products/:id",
+  verifyToken,
+  verifyRole("store_manager"),
+  upload.array("images", 5),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product ID.",
+        });
+      }
+
+      const existingProduct = await productsCollection.findOne({
+        _id: new ObjectId(id),
+        managerId: req.user.id,
+      });
+
+      if (!existingProduct) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found.",
+        });
+      }
+
+      const {
+        name,
+        category,
+        price,
+        discount,
+        unit,
+        stock,
+        shortDescription,
+        description,
+      } = req.body;
+
+      if (
+        !name?.trim() ||
+        !category ||
+        !price ||
+        !unit ||
+        stock === undefined ||
+        !shortDescription?.trim()
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please fill in all required fields.",
+        });
+      }
+
+      const regularPrice = Number(price);
+      const discountPercentage = Number(discount || 0);
+      const stockQuantity = Number(stock);
+
+      if (
+        !Number.isFinite(regularPrice) ||
+        regularPrice <= 0 ||
+        !Number.isFinite(discountPercentage) ||
+        discountPercentage < 0 ||
+        discountPercentage > 100 ||
+        !Number.isInteger(stockQuantity) ||
+        stockQuantity < 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide valid price, discount and stock.",
+        });
+      }
+
+      let retainedImages = req.body.existingImages || [];
+
+      if (!Array.isArray(retainedImages)) {
+        retainedImages = [retainedImages];
+      }
+
+      const uploadedFiles = req.files || [];
+      const imageUrls = req.body.imageUrls
+        ? Array.isArray(req.body.imageUrls)
+          ? req.body.imageUrls
+          : [req.body.imageUrls]
+        : [];
+
+      if (retainedImages.length + uploadedFiles.length + imageUrls.length > 5) {
+        return res.status(400).json({
+          success: false,
+          message: "Maximum 5 images are allowed.",
+        });
+      }
+
+      const uploadedImageUrls = [];
+
+      for (const file of uploadedFiles) {
+        const imageUrl = await uploadToImgBB(
+          file.buffer.toString("base64"),
+        );
+        uploadedImageUrls.push(imageUrl);
+      }
+
+      for (const imageLink of imageUrls) {
+        let parsedUrl;
+
+        try {
+          parsedUrl = new URL(imageLink.trim());
+        } catch {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid image URL.",
+          });
+        }
+
+        if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+          return res.status(400).json({
+            success: false,
+            message: "Only HTTP or HTTPS image URLs are allowed.",
+          });
+        }
+
+        const importedImage = await uploadToImgBB(imageLink.trim());
+        uploadedImageUrls.push(importedImage);
+      }
+
+      const finalImages = [
+        ...retainedImages,
+        ...uploadedImageUrls,
+      ];
+
+      if (finalImages.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "At least one product image is required.",
+        });
+      }
+
+      const discountPrice =
+        discountPercentage > 0
+          ? Number(
+              (
+                regularPrice -
+                (regularPrice * discountPercentage) / 100
+              ).toFixed(2),
+            )
+          : null;
+
+      const updatedProduct = {
+        name: name.trim(),
+        image: finalImages[0],
+        images: finalImages,
+        category,
+        price: regularPrice,
+        discount: discountPercentage,
+        discountPrice,
+        unit,
+        stock: stockQuantity,
+        shortDescription: shortDescription.trim(),
+        description: description?.trim() || "",
+        updatedAt: new Date(),
+      };
+
+      await productsCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          managerId: req.user.id,
+        },
+        { $set: updatedProduct },
+      );
+
+      res.status(200).json({
+        success: true,
+        message: "Product updated successfully.",
+        product: {
+          ...existingProduct,
+          ...updatedProduct,
+        },
+      });
+    } catch (error) {
+      console.error("UPDATE MANAGER PRODUCT ERROR:", error);
+      res.status(500).json({
+        success: false,
+        message: error.message || "Failed to update product.",
+      });
+    }
+  },
+);
     // 1. Upload image from computer
     app.post(
       "/profile/upload-image",
