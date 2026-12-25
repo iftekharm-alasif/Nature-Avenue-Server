@@ -78,118 +78,294 @@ async function run() {
 
     // Save profile image URL to MongoDB
 
-async function saveProfileImage(userId, imageUrl) {
-  const conditions = [{ id: userId }];
+    async function saveProfileImage(userId, imageUrl) {
+      const conditions = [{ id: userId }];
 
-  // Better Auth MongoDB ObjectId support
-  if (ObjectId.isValid(userId)) {
-    conditions.push({
-      _id: new ObjectId(userId),
-    });
-  }
-
-  // String _id support
-  conditions.push({
-    _id: userId,
-  });
-
-  const result = await usersCollection.updateOne(
-    { $or: conditions },
-    {
-      $set: {
-        image: imageUrl,
-        updatedAt: new Date(),
-      },
-    }
-  );
-
-  if (result.matchedCount === 0) {
-    console.error("USER NOT FOUND:", userId);
-
-    throw new Error("User not found in Better Auth database.");
-  }
-
-  return imageUrl;
-}
-
-// Get logged-in customer's orders
-app.get(
-  "/customer/orders",
-  verifyToken,
-  verifyRole("customer"),
-  async (req, res) => {
-    try {
-      const orders = await ordersCollection
-        .find({ customerId: req.user.id })
-        .sort({ createdAt: -1 })
-        .toArray();
-
-      res.status(200).json({
-        success: true,
-        orders,
-      });
-    } catch (error) {
-      console.error("CUSTOMER ORDERS ERROR:", error);
-
-      res.status(500).json({
-        success: false,
-        message: "Failed to fetch your orders.",
-      });
-    }
-  }
-);
-
-// Cancel a pending order
-app.patch(
-  "/customer/orders/:id/cancel",
-  verifyToken,
-  verifyRole("customer"),
-  async (req, res) => {
-    try {
-      const { id } = req.params;
-
-      if (!ObjectId.isValid(id)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid order ID.",
+      // Better Auth MongoDB ObjectId support
+      if (ObjectId.isValid(userId)) {
+        conditions.push({
+          _id: new ObjectId(userId),
         });
       }
 
-      const result = await ordersCollection.updateOne(
-        {
-          _id: new ObjectId(id),
-          customerId: req.user.id,
-          status: "pending",
-        },
+      // String _id support
+      conditions.push({
+        _id: userId,
+      });
+
+      const result = await usersCollection.updateOne(
+        { $or: conditions },
         {
           $set: {
-            status: "cancel",
+            image: imageUrl,
             updatedAt: new Date(),
           },
-        }
+        },
       );
 
       if (result.matchedCount === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "Order not found or can no longer be cancelled.",
-        });
+        console.error("USER NOT FOUND:", userId);
+
+        throw new Error("User not found in Better Auth database.");
       }
 
-      res.status(200).json({
-        success: true,
-        message: "Order cancelled successfully.",
-      });
-    } catch (error) {
-      console.error("CANCEL ORDER ERROR:", error);
-
-      res.status(500).json({
-        success: false,
-        message: "Failed to cancel order.",
-      });
+      return imageUrl;
     }
-  }
-);
+
+    // Get logged-in customer's orders
+    app.get(
+      "/customer/orders",
+      verifyToken,
+      verifyRole("customer"),
+      async (req, res) => {
+        try {
+          const orders = await ordersCollection
+            .find({ customerId: req.user.id })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+          res.status(200).json({
+            success: true,
+            orders,
+          });
+        } catch (error) {
+          console.error("CUSTOMER ORDERS ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to fetch your orders.",
+          });
+        }
+      },
+    );
+
+    // Cancel a pending order
+    app.patch(
+      "/customer/orders/:id/cancel",
+      verifyToken,
+      verifyRole("customer"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!ObjectId.isValid(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid order ID.",
+            });
+          }
+
+          const result = await ordersCollection.updateOne(
+            {
+              _id: new ObjectId(id),
+              customerId: req.user.id,
+              status: "pending",
+            },
+            {
+              $set: {
+                status: "cancel",
+                updatedAt: new Date(),
+              },
+            },
+          );
+
+          if (result.matchedCount === 0) {
+            return res.status(404).json({
+              success: false,
+              message: "Order not found or can no longer be cancelled.",
+            });
+          }
+
+          res.status(200).json({
+            success: true,
+            message: "Order cancelled successfully.",
+          });
+        } catch (error) {
+          console.error("CANCEL ORDER ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: "Failed to cancel order.",
+          });
+        }
+      },
+    );
+
+    // Add Product - Store Manager (Maximum 5 Images)
+    app.post(
+      "/manager/products",
+      verifyToken,
+      verifyRole("store_manager"),
+      upload.array("images", 5),
+      async (req, res) => {
+        try {
+          const {
+            name,
+            category,
+            price,
+            discount,
+            unit,
+            stock,
+            shortDescription,
+            description,
+          } = req.body;
+
+          if (
+            !name?.trim() ||
+            !category ||
+            !price ||
+            !unit ||
+            stock === undefined ||
+            !shortDescription?.trim()
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Please fill in all required fields.",
+            });
+          }
+
+          const regularPrice = Number(price);
+          const discountPercentage = Number(discount || 0);
+          const stockQuantity = Number(stock);
+
+          if (
+            !Number.isFinite(regularPrice) ||
+            regularPrice <= 0 ||
+            !Number.isFinite(discountPercentage) ||
+            discountPercentage < 0 ||
+            discountPercentage > 100 ||
+            !Number.isInteger(stockQuantity) ||
+            stockQuantity < 0
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Please provide valid price, discount and stock.",
+            });
+          }
+console.log("LOGGED IN MANAGER ID:", req.user.id);
+console.log("LOGGED IN MANAGER ROLE:", req.user.role);
+
+const allStores = await storesCollection.find({}).toArray();
+
+console.log("ALL STORES:", allStores);
+          // Find assigned store
+const assignedStore = await storesCollection.findOne({
+  managerId: req.user.id,
+});
+
+console.log("ASSIGNED STORE:", assignedStore);
+
+          if (!assignedStore) {
+            return res.status(403).json({
+              success: false,
+              message: "No store is assigned to your account.",
+            });
+          }
+
+          // Get uploaded files and image URLs
+          const imageUrls = req.body.imageUrls
+            ? Array.isArray(req.body.imageUrls)
+              ? req.body.imageUrls
+              : [req.body.imageUrls]
+            : [];
+
+          const uploadedFiles = req.files || [];
+
+          if (uploadedFiles.length + imageUrls.length === 0) {
+            return res.status(400).json({
+              success: false,
+              message: "Please upload at least one product image.",
+            });
+          }
+
+          if (uploadedFiles.length + imageUrls.length > 5) {
+            return res.status(400).json({
+              success: false,
+              message: "Maximum 5 images are allowed per product.",
+            });
+          }
+
+          // Upload computer images to ImgBB
+          const uploadedImageUrls = await Promise.all(
+            uploadedFiles.map((file) =>
+              uploadToImgBB(file.buffer.toString("base64")),
+            ),
+          );
+
+          // Import URL images to ImgBB
+          for (const imageLink of imageUrls) {
+            let parsedUrl;
+
+            try {
+              parsedUrl = new URL(imageLink.trim());
+            } catch {
+              return res.status(400).json({
+                success: false,
+                message: "Invalid image URL.",
+              });
+            }
+
+            if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+              return res.status(400).json({
+                success: false,
+                message: "Only HTTP and HTTPS image URLs are allowed.",
+              });
+            }
+
+            const importedImage = await uploadToImgBB(imageLink.trim());
+            uploadedImageUrls.push(importedImage);
+          }
+
+          const discountPrice =
+            discountPercentage > 0
+              ? Number(
+                  (
+                    regularPrice -
+                    (regularPrice * discountPercentage) / 100
+                  ).toFixed(2),
+                )
+              : null;
+
+          const newProduct = {
+            name: name.trim(),
+            image: uploadedImageUrls[0],
+            images: uploadedImageUrls,
+            rating: 0,
+            category,
+            discount: discountPercentage,
+            storeName: assignedStore.storeName || assignedStore.name,
+            storeId: assignedStore._id,
+            managerId: req.user.id,
+            price: regularPrice,
+            discountPrice,
+            unit,
+            stock: stockQuantity,
+            shortDescription: shortDescription.trim(),
+            description: description?.trim() || "",
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          };
+
+          const result = await productsCollection.insertOne(newProduct);
+
+          res.status(201).json({
+            success: true,
+            message: "Product added successfully.",
+            product: {
+              ...newProduct,
+              _id: result.insertedId,
+            },
+          });
+        } catch (error) {
+          console.error("ADD PRODUCT ERROR:", error);
+
+          res.status(500).json({
+            success: false,
+            message: error.message || "Failed to add product.",
+          });
+        }
+      },
+    );
 
     // 1. Upload image from computer
     app.post(
