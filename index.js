@@ -242,18 +242,18 @@ async function run() {
               message: "Please provide valid price, discount and stock.",
             });
           }
-console.log("LOGGED IN MANAGER ID:", req.user.id);
-console.log("LOGGED IN MANAGER ROLE:", req.user.role);
+          console.log("LOGGED IN MANAGER ID:", req.user.id);
+          console.log("LOGGED IN MANAGER ROLE:", req.user.role);
 
-const allStores = await storesCollection.find({}).toArray();
+          const allStores = await storesCollection.find({}).toArray();
 
-console.log("ALL STORES:", allStores);
+          console.log("ALL STORES:", allStores);
           // Find assigned store
-const assignedStore = await storesCollection.findOne({
-  managerId: req.user.id,
-});
+          const assignedStore = await storesCollection.findOne({
+            managerId: req.user.id,
+          });
 
-console.log("ASSIGNED STORE:", assignedStore);
+          console.log("ASSIGNED STORE:", assignedStore);
 
           if (!assignedStore) {
             return res.status(403).json({
@@ -367,6 +367,141 @@ console.log("ASSIGNED STORE:", assignedStore);
       },
     );
 
+    // GET: Manager-এর নিজের Store-এর Products
+app.get(
+  "/manager/products",
+  verifyToken,
+  verifyRole("store_manager"),
+  async (req, res) => {
+    try {
+      const products = await productsCollection
+        .find({ managerId: req.user.id })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.json({
+        success: true,
+        products,
+      });
+    } catch (error) {
+      console.error("GET MANAGER PRODUCTS ERROR:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to fetch products.",
+      });
+    }
+  }
+);
+
+// DELETE: Manager নিজের Product-ই delete করতে পারবে
+app.delete(
+  "/manager/products/:id",
+  verifyToken,
+  verifyRole("store_manager"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product ID.",
+        });
+      }
+
+      const result = await productsCollection.deleteOne({
+        _id: new ObjectId(id),
+        managerId: req.user.id,
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found or you are not authorized to delete it.",
+        });
+      }
+
+      res.json({
+        success: true,
+        message: "Product deleted successfully.",
+      });
+    } catch (error) {
+      console.error("DELETE MANAGER PRODUCT ERROR:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to delete product.",
+      });
+    }
+  }
+);
+
+// GET Manager Products
+app.get(
+  "/manager/products",
+  verifyToken,
+  verifyRole("store_manager"),
+  async (req, res) => {
+    try {
+      const products = await productsCollection
+        .find({ managerId: req.user.id })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).json({
+        success: true,
+        products,
+      });
+    } catch (error) {
+      console.error("GET MANAGER PRODUCTS ERROR:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to fetch products.",
+      });
+    }
+  },
+);
+
+// DELETE Manager Product
+app.delete(
+  "/manager/products/:id",
+  verifyToken,
+  verifyRole("store_manager"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product ID.",
+        });
+      }
+
+      const result = await productsCollection.deleteOne({
+        _id: new ObjectId(id),
+        managerId: req.user.id,
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found or you do not have permission to delete it.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Product deleted successfully.",
+      });
+    } catch (error) {
+      console.error("DELETE MANAGER PRODUCT ERROR:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to delete product.",
+      });
+    }
+  },
+);
     // 1. Upload image from computer
     app.post(
       "/profile/upload-image",
